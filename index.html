@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>騒音計</title>
+<meta name="theme-color" content="#1f6feb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="騒音計">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+/*
+  騒音計（PCブラウザ用・単一HTML）
+  - マイク入力をWeb Audio APIで解析し、A特性で重み付けした音圧レベルを表示
+  - 値は「校正値」を足した概算dB。正確な値はスマホの騒音計アプリ等と合わせて校正する
+  - 「環境音」と「テスト音」を10秒ずつ測って差を比べる機能つき
+*/
+:root{
+  --bg:#f6f7f9; --card:#fff; --ink:#15191e; --sub:#5b6470; --line:#dde1e6;
+  --accent:#1f6feb; --ok:#1a7f37; --warn:#b07400; --ng:#c62828;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0f1216;--card:#171b21;--ink:#e8ebef;--sub:#9aa4b0;--line:#2a313a;--accent:#5a9bff;--ok:#3fb950;--warn:#d29922;--ng:#f06262}
+}
+*{box-sizing:border-box;min-width:0} /* 長い文字で親を押し広げない */
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Hiragino Sans","Yu Gothic UI",sans-serif}
+/* 画面は固定幅(--design-w)でレイアウトし、ウィンドウに収まるよう全体を拡大縮小する（スクロールなし） */
+html,body{height:100%;overflow:hidden}
+main{--design-w:360px;width:var(--design-w);padding:16px 12px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;transform-origin:0 0}
+h1{font-size:22px;margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.big{font-size:clamp(56px,14vw,96px);font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.big small{font-size:.3em;color:var(--sub);margin-left:6px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.stat{color:var(--sub);font-size:13px}
+.stat b{display:block;color:var(--ink);font-size:22px;font-variant-numeric:tabular-nums}
+button{font:inherit;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+canvas{width:100%;height:120px;display:block}
+select{font:inherit;flex:1 1 0;width:100%;text-overflow:ellipsis;min-height:40px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+input[type=number]{font:inherit;width:90px;min-height:40px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.cmp{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.verdict{margin-top:12px;font-weight:700}
+.note{color:var(--sub);font-size:13px;margin:0}
+.err{color:var(--ng)}
+.leak{display:grid;gap:8px;margin-top:10px}
+.leak-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:8px 10px;border-radius:8px;background:var(--bg)}
+.leak-row b{font-variant-numeric:tabular-nums;white-space:nowrap}
+.badge{min-width:72px;text-align:center;padding:4px 8px;border-radius:999px;font-size:13px;font-weight:700;color:#fff;background:var(--sub)}
+.badge.ok{background:var(--ok)}.badge.warn{background:var(--warn)}.badge.ng{background:var(--ng)}
+</style>
+</head>
+<body>
+<main>
+  <h1>騒音計</h1>
+
+  <!-- 現在値 -->
+  <section class="card">
+    <div class="big"><span id="now">--</span><small>dB(A)</small></div>
+    <div class="stats">
+      <div class="stat">最大<b id="max">--</b></div>
+      <div class="stat">平均<b id="avg">--</b></div>
+      <div class="stat">経過<b id="time">0秒</b></div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button id="startBtn" class="primary">測定開始</button>
+      <button id="resetBtn">リセット</button>
+    </div>
+    <p id="msg" class="note" style="margin-top:8px"></p>
+  </section>
+
+  <!-- 漏れ判定（RC造の遮音性能からの推定） -->
+  <section class="card">
+    <strong>漏れ判定（RC造の目安）</strong>
+    <div class="leak" id="leak"></div>
+    <p class="note" style="margin-top:8px">夜の静かな時間に聞こえるかの推定。低音や足音は数値より伝わりやすいです。</p>
+  </section>
+
+  <!-- 履歴グラフ（直近60秒） -->
+  <section class="card">
+    <canvas id="graph"></canvas>
+    <p class="note">直近60秒</p>
+  </section>
+
+  <!-- 比較測定 -->
+  <section class="card">
+    <strong>比較（各10秒）</strong>
+    <div class="row" style="margin-top:10px">
+      <button id="baseBtn" disabled>① 環境音を測る</button>
+      <button id="testBtn" disabled>② テスト音を測る</button>
+    </div>
+    <div class="cmp">
+      <div class="stat">環境音<b id="baseVal">--</b></div>
+      <div class="stat">テスト音<b id="testVal">--</b></div>
+      <div class="stat">差<b id="diffVal">--</b></div>
+    </div>
+    <div id="verdict" class="verdict"></div>
+  </section>
+
+  <!-- 設定（マイク選択・校正） -->
+  <section class="card" style="display:grid;gap:12px">
+    <div class="row">
+      <label for="mic">マイク</label>
+      <select id="mic"><option value="">既定のマイク</option></select>
+    </div>
+    <div class="row">
+      <label for="offset">校正値</label>
+      <input id="offset" type="number" step="1" value="120">
+      <span class="note">スマホの騒音計と同じ値になるよう調整（マイクごとに保存）</span>
+    </div>
+  </section>
+</main>
+
+<script>
+{
+  // ===== 設定 =====
+  const FFT_SIZE = 4096;       // 周波数分解能
+  const UPDATE_MS = 100;       // 表示更新間隔
+  const HISTORY_SEC = 60;      // グラフの表示範囲
+  const COMPARE_SEC = 10;      // 比較測定の長さ
+  // 漏れ判定: 経路ごとの遮音量(dB)。RC造の戸境壁(D-45〜50)、一般的なアルミサッシ(閉)を想定
+  // bg: 聞く側の夜の暗騒音(dB)。室内は約30dB、屋外（住宅地）は約40dB
+  const LEAK_ROUTES = [
+    {name:'隣の部屋（壁）', loss:45, bg:30},
+    {name:'上の部屋（床）', loss:45, bg:30},
+    {name:'窓の外（閉）',   loss:25, bg:40},
+  ];
+  // 判定: 伝わった音 − 暗騒音 の差(dB)。10dB以上下回れば紛れて聞こえない
+  const LEAK_LEVELS = [
+    {below:-10,      label:'安全',     cls:'ok'},
+    {below:0,        label:'注意',     cls:'warn'},
+    {below:Infinity, label:'漏れてる', cls:'ng'},
+  ];
+  const LEAK_HOLD_SEC = 3;     // 判定は直近3秒の最大（1秒平均）で行う
+  const DEFAULT_OFFSET = 120;  // dBFS → 概算dB の初期校正値（PC内蔵マイクの目安）
+
+  // ===== 要素 =====
+  const $ = id => document.getElementById(id);
+  const el = {
+    now:$('now'), max:$('max'), avg:$('avg'), time:$('time'), msg:$('msg'),
+    start:$('startBtn'), reset:$('resetBtn'), graph:$('graph'),
+    base:$('baseBtn'), test:$('testBtn'),
+    baseVal:$('baseVal'), testVal:$('testVal'), diffVal:$('diffVal'), verdict:$('verdict'),
+    offset:$('offset'), leak:$('leak'), mic:$('mic')
+  };
+
+  // ===== 状態 =====
+  let ctx = null, analyser = null, stream = null, timer = null;
+  let freqBuf = null, aWeights = null;
+  let stats = newStats();
+  let history = [];                       // 直近の測定値(dB)
+  let fitScale = 1;                       // ウィンドウに合わせた拡大率
+  let leakHistory = [];                   // 1秒平均の履歴(dB)。漏れ判定用
+  let compare = null;                     // 比較測定中: {kind, sumPow, n, until}
+  const result = {base:null, test:null};  // 比較結果(dB)
+
+  function newStats(){ return {max:-Infinity, sumPow:0, n:0, startedAt:Date.now()}; }
+
+  // ===== 設定の保存/読込（localStorage） =====
+  const store = {
+    get(key){ try { return localStorage.getItem(key); } catch(e){ return null; } },
+    set(key, v){ try { localStorage.setItem(key, v); } catch(e){} }
+  };
+  const MIC_KEY = 'soundMeterMic';                                  // 選択中のマイクID（''=既定）
+  const offsetKey = () => 'soundMeterOffset:' + (el.mic.value || 'default'); // 校正値はマイクごと
+
+  function loadOffset(){
+    // マイク別の値 → 旧バージョンの共通値 → 初期値 の順に使う
+    const v = store.get(offsetKey()) ?? store.get('soundMeterOffset');
+    el.offset.value = v ?? DEFAULT_OFFSET;
+  }
+  el.offset.addEventListener('change', () => store.set(offsetKey(), el.offset.value));
+  const offset = () => Number(el.offset.value) || DEFAULT_OFFSET;
+
+  // ===== マイク一覧 =====
+  async function refreshMics(){
+    const devices = (await navigator.mediaDevices.enumerateDevices())
+      .filter(d => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const saved = store.get(MIC_KEY) || '';
+    el.mic.replaceChildren(new Option('既定のマイク', ''),
+      ...devices.map((d, i) => new Option(d.label || `マイク ${i + 1}`, d.deviceId)));
+    // 保存したマイクが見つからなければ既定に戻す（保存値は残し、再接続時に復帰）
+    el.mic.value = devices.some(d => d.deviceId === saved) ? saved : '';
+    loadOffset();
+  }
+
+  el.mic.addEventListener('change', () => {
+    store.set(MIC_KEY, el.mic.value);
+    loadOffset();
+    if (timer) { stop(); start(); } // 測定中なら新しいマイクで測り直す
+  });
+  navigator.mediaDevices?.addEventListener('devicechange', refreshMics);
+
+  // ===== A特性の重み（IEC 61672 の近似式, 振幅比） =====
+  function aWeight(f){
+    const f2 = f*f;
+    const ra = (12194**2 * f2*f2) /
+      ((f2 + 20.6**2) * Math.sqrt((f2 + 107.7**2)*(f2 + 737.9**2)) * (f2 + 12194**2));
+    return ra * 10**(2.0/20); // 1kHzで0dBになるよう補正
+  }
+
+  // ===== dB ⇔ パワー =====
+  const toPow = db => 10**(db/10);
+  const toDb = p => 10*Math.log10(p);
+
+  // ===== 1回分の測定値（A特性・校正前のdBFS相当） =====
+  function measure(){
+    analyser.getFloatFrequencyData(freqBuf);
+    let sum = 0;
+    for (let i = 1; i < freqBuf.length; i++) {
+      const v = freqBuf[i];
+      if (v === -Infinity) continue;
+      sum += toPow(v) * aWeights[i];
+    }
+    return sum > 0 ? toDb(sum) : -120;
+  }
+
+  // ===== 測定開始/停止 =====
+  async function start(){
+    // 自動音量調整・ノイズ除去を切って生の音を取る
+    const audio = {echoCancellation:false, noiseSuppression:false, autoGainControl:false};
+    const micId = store.get(MIC_KEY) || ''; // 許可前は一覧にIDが出ないことがあるため保存値を使う
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({audio: micId ? {...audio, deviceId:{exact:micId}} : audio});
+      } catch(e) {
+        if (!micId) throw e;
+        stream = await navigator.mediaDevices.getUserMedia({audio}); // 選択マイクが無ければ既定で開く
+      }
+      refreshMics(); // 許可後はマイク名が取れるので一覧を更新
+    } catch(e) {
+      el.msg.textContent = 'マイクを使えません。ブラウザの許可を確認してください。';
+      el.msg.className = 'note err';
+      return;
+    }
+    ctx = new AudioContext();
+    await ctx.resume(); // スマホ（特にiPhone）はボタン操作の中で再開が必要
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = FFT_SIZE;
+    analyser.smoothingTimeConstant = 0;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+
+    freqBuf = new Float32Array(analyser.frequencyBinCount);
+    const binHz = ctx.sampleRate / FFT_SIZE;
+    aWeights = Array.from(freqBuf, (_, i) => aWeight(i * binHz) ** 2); // パワー用に二乗
+
+    stats = newStats();
+    timer = setInterval(tick, UPDATE_MS);
+    el.start.textContent = '停止';
+    el.start.classList.remove('primary');
+    el.base.disabled = el.test.disabled = false;
+    el.msg.textContent = '';
+  }
+
+  function stop(){
+    clearInterval(timer); timer = null;
+    stream?.getTracks().forEach(t => t.stop());
+    ctx?.close();
+    ctx = analyser = stream = null;
+    compare = null;
+    el.start.textContent = '測定開始';
+    el.start.classList.add('primary');
+    el.base.disabled = el.test.disabled = true;
+    el.base.textContent = '① 環境音を測る';
+    el.test.textContent = '② テスト音を測る';
+  }
+
+  // ===== 定期処理 =====
+  function tick(){
+    const db = measure() + offset();
+    stats.max = Math.max(stats.max, db);
+    stats.sumPow += toPow(db); stats.n++;
+    history.push(db);
+    const maxLen = HISTORY_SEC * 1000 / UPDATE_MS;
+    if (history.length > maxLen) history.shift();
+
+    if (compare) updateCompare(db);
+    render(db);
+    updateLeak();
+  }
+
+  // ===== 比較測定 =====
+  function beginCompare(kind){
+    compare = {kind, sumPow:0, n:0, until:Date.now() + COMPARE_SEC*1000};
+    el.base.disabled = el.test.disabled = true;
+  }
+
+  function updateCompare(db){
+    compare.sumPow += toPow(db); compare.n++;
+    const left = Math.ceil((compare.until - Date.now())/1000);
+    const btn = compare.kind === 'base' ? el.base : el.test;
+    btn.textContent = `測定中… ${Math.max(left,0)}秒`;
+    if (Date.now() < compare.until) return;
+
+    result[compare.kind] = toDb(compare.sumPow / compare.n);
+    el.base.textContent = '① 環境音を測る';
+    el.test.textContent = '② テスト音を測る';
+    el.base.disabled = el.test.disabled = false;
+    compare = null;
+    renderCompare();
+  }
+
+  function renderCompare(){
+    const {base, test} = result;
+    el.baseVal.textContent = base === null ? '--' : base.toFixed(1);
+    el.testVal.textContent = test === null ? '--' : test.toFixed(1);
+    if (base === null || test === null) { el.diffVal.textContent = '--'; el.verdict.textContent = ''; return; }
+
+    const diff = test - base;
+    el.diffVal.textContent = (diff >= 0 ? '+' : '') + diff.toFixed(1);
+    // 判定の目安: 3dB未満はほぼ区別できない、10dB以上ははっきり分かる
+    let text, color;
+    if (diff < 3)       { text = '環境音に紛れています';   color = 'var(--ok)'; }
+    else if (diff < 10) { text = '注意すると聞こえるレベル'; color = 'var(--warn)'; }
+    else                { text = 'はっきり聞こえるレベル';   color = 'var(--ng)'; }
+    el.verdict.textContent = text;
+    el.verdict.style.color = color;
+  }
+
+  // ===== 漏れ判定 =====
+  const levelOf = db => LEAK_LEVELS.find(l => db < l.below);
+
+  function updateLeak(){
+    // 直近1秒の平均を求め、直近数秒の最大値で判定（笑い声など一瞬の大声も拾う）
+    const perSec = 1000 / UPDATE_MS;
+    const last = history.slice(-perSec);
+    const leq = toDb(last.reduce((a, v) => a + toPow(v), 0) / last.length);
+    leakHistory.push(leq);
+    if (leakHistory.length > LEAK_HOLD_SEC * perSec) leakHistory.shift();
+    renderLeak(Math.max(...leakHistory));
+  }
+
+  function renderLeak(indoorDb){
+    el.leak.innerHTML = LEAK_ROUTES.map(r => {
+      const out = indoorDb - r.loss;
+      const lv = levelOf(out - r.bg);
+      return `<div class="leak-row"><span>${r.name}</span><b>${out < 0 ? '0' : out.toFixed(0)} dB</b><span class="badge ${lv.cls}">${lv.label}</span></div>`;
+    }).join('');
+  }
+
+  // ===== 表示 =====
+  function render(db){
+    el.now.textContent = db.toFixed(1);
+    el.max.textContent = stats.max.toFixed(1);
+    el.avg.textContent = toDb(stats.sumPow / stats.n).toFixed(1);
+    el.time.textContent = Math.floor((Date.now() - stats.startedAt)/1000) + '秒';
+    drawGraph();
+  }
+
+  function drawGraph(){
+    const c = el.graph, dpr = (window.devicePixelRatio || 1) * fitScale; // 拡大分も高解像度で描く
+    const W = c.clientWidth, H = c.clientHeight;
+    const pw = Math.round(W*dpr), ph = Math.round(H*dpr);
+    if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph; }
+    const g = c.getContext('2d');
+    g.setTransform(pw/W,0,0,ph/H,0,0);
+    g.clearRect(0,0,W,H);
+
+    const css = getComputedStyle(document.documentElement);
+    const MIN = 20, MAX = 100; // 縦軸の範囲(dB)
+    const y = v => H - (Math.min(Math.max(v,MIN),MAX) - MIN) / (MAX - MIN) * H;
+
+    // 目盛り線
+    g.strokeStyle = css.getPropertyValue('--line'); g.fillStyle = css.getPropertyValue('--sub');
+    g.font = '11px system-ui'; g.lineWidth = 1;
+    for (let v = 40; v <= 80; v += 20) {
+      g.beginPath(); g.moveTo(0, y(v)); g.lineTo(W, y(v)); g.stroke();
+      g.fillText(v + 'dB', 4, y(v) - 3);
+    }
+    // 測定値
+    const maxLen = HISTORY_SEC * 1000 / UPDATE_MS;
+    g.strokeStyle = css.getPropertyValue('--accent'); g.lineWidth = 2;
+    g.beginPath();
+    history.forEach((v, i) => {
+      const x = W - (history.length - 1 - i) * (W / maxLen);
+      i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v));
+    });
+    g.stroke();
+  }
+
+  // ===== イベント =====
+  el.start.addEventListener('click', () => timer ? stop() : start());
+  el.reset.addEventListener('click', () => {
+    stats = newStats(); history = []; leakHistory = [];
+    result.base = result.test = null; renderCompare();
+    ['now','max','avg'].forEach(k => el[k].textContent = '--');
+    el.time.textContent = '0秒';
+    drawGraph();
+  });
+  el.base.addEventListener('click', () => beginCompare('base'));
+  el.test.addEventListener('click', () => beginCompare('test'));
+  // ===== ウィンドウに合わせて全体を拡大縮小 =====
+  const mainEl = document.querySelector('main');
+  function fit(){
+    // offsetWidth/Height は transform の影響を受けない（=レイアウト上の本来のサイズ）
+    // 念のため中身のはみ出し(scroll*)も含めた大きさで計算する
+    const w = Math.max(mainEl.offsetWidth, mainEl.scrollWidth), h = Math.max(mainEl.offsetHeight, mainEl.scrollHeight);
+    fitScale = Math.min(innerWidth / w, innerHeight / h);
+    const x = (innerWidth - w * fitScale) / 2; // 横に余ったら中央寄せ
+    mainEl.style.transform = `translate(${x}px,0) scale(${fitScale})`;
+    drawGraph();
+  }
+  window.addEventListener('resize', fit);
+  new ResizeObserver(fit).observe(mainEl); // 判定結果の表示などで中身の高さが変わったとき
+
+  // PCアプリは起動したらすぐ測定開始。ブラウザ（スマホ）は「測定開始」ボタンで開始
+  const isDesktopApp = navigator.userAgent.includes('Electron');
+  refreshMics().catch(() => {}).finally(() => { if (isDesktopApp) start(); });
+}
+</script>
+<script>
+  // ホーム画面に追加したときオフラインでも開けるようにする（PCアプリ・file://では無視）
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
